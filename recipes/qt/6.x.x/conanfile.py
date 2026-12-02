@@ -40,7 +40,7 @@ class QtConan(ConanFile):
 
     options = {
         "shared": [True, False],
-        "opengl": ["no", "desktop", "dynamic"],
+        "opengl": ["no", "desktop", "dynamic", "es2"],
         "with_vulkan": [True, False],
         "openssl": [True, False],
         "with_pcre2": [True, False],
@@ -131,6 +131,18 @@ class QtConan(ConanFile):
     def _apple_embedded(self):
         # UIKit platforms: no host tools, no QProcess
         return is_apple_os(self) and self.settings.os != "Macos"
+
+    @property
+    def _tools_from_host(self):
+        return self._apple_embedded or self.settings.os == "Emscripten"
+
+    @property
+    def _has_threads(self):
+        if "thread" in str(self.options.disabled_features).split():
+            return False
+        if self.settings.os == "Emscripten":
+            return self.settings.get_safe("compiler.threads") == "posix"
+        return True
 
     @property
     def _get_module_tree(self):
@@ -278,6 +290,9 @@ class QtConan(ConanFile):
         if skip_ci_reason:
             # Currently failing on CI for gcc11, see conan-io/conan-center-index#13472
             raise ConanInvalidConfiguration(skip_ci_reason)
+
+        if self.settings.os == "Emscripten" and self.settings.get_safe("compiler.threads") == "wasm_workers":
+            raise ConanInvalidConfiguration("Qt for WebAssembly supports POSIX threads, not compiler.threads=wasm_workers")
 
         if self.settings_target is None:
             # Raise when consumed in the host context, but allow comaptible when
@@ -451,7 +466,7 @@ class QtConan(ConanFile):
             self.tool_requires("wayland/1.22.0")
         if cross_building(self):
             tool_options = {}
-            if self._apple_embedded:
+            if self._tools_from_host:
                 # Tools are not built for the target (see QT_FORCE_BUILD_TOOLS), the build context Qt must provide them
                 tool_modules = ["qttools", "qtshadertools", "qtdeclarative", "qtremoteobjects", "qtscxml",
                                 "qtquick3d", "qtlottie", "qtopcua", "qtcanvaspainter"]
@@ -607,6 +622,8 @@ class QtConan(ConanFile):
         for feature in str(self.options.disabled_features).split():
             tc.variables[f"FEATURE_{feature}"] = "OFF"
 
+        if self.settings.os == "Emscripten":
+            tc.variables["FEATURE_thread"] = "ON" if self._has_threads else "OFF"
 
         if is_apple_os(self):
             # On by default on all Apple platforms, package_info() expects lib/libQt6*.a
@@ -637,8 +654,8 @@ class QtConan(ConanFile):
             tc.cache_variables["QT_HOST_PATH"] = qt_build_package_folder
             # Stand-in for Qt6CoreTools - which is loaded for the executable targets
             tc.cache_variables["CMAKE_PROJECT_Qt_INCLUDE"] = os.path.join(qt_build_package_folder, self._cmake_executables_file)
-            # The iOS SDK cannot build the tools (no ApplicationServices), they come from QT_HOST_PATH
-            tc.cache_variables["QT_FORCE_BUILD_TOOLS"] = not self._apple_embedded
+            # Apple embedded and Emscripten builds use tools from QT_HOST_PATH.
+            tc.cache_variables["QT_FORCE_BUILD_TOOLS"] = not self._tools_from_host
             if self._apple_embedded and self.options.qttranslations:
                 # qttranslations needs qt_add_lrelease(), which is not loaded when lrelease comes from CMAKE_PROJECT_Qt_INCLUDE
                 linguist_tools_macros = os.path.join(qt_build_package_folder, "lib", "cmake", "Qt6LinguistTools", "Qt6LinguistToolsMacros.cmake")
@@ -972,6 +989,10 @@ class QtConan(ConanFile):
             targets.append("qopcuaxmldatatypes2cpp")
         if self.options.get_safe("qtcanvaspainter"):
             targets.append("qcshadergen")
+        host_tools_from_build = cross_building(self) and self._tools_from_host
+        if host_tools_from_build:
+            # These cross builds use tools supplied by the build-context Qt package.
+            targets = []
         for target in targets:
             exe_path = None
             for path_ in [f"bin/{target}{extension}",
@@ -996,6 +1017,16 @@ class QtConan(ConanFile):
                     add_executable(Qt::{target} IMPORTED)
                     set_target_properties(Qt::{target} PROPERTIES IMPORTED_LOCATION ${{CMAKE_CURRENT_LIST_DIR}}/../../../{exe_path})
                 endif()
+                """)
+
+        if host_tools_from_build:
+            host_tools_cmake = self._cmake_executables_file.replace(os.sep, "/")
+            # Apple embedded and Wasm builds use the build-context Qt for missing tools.
+            filecontents += textwrap.dedent(f"""\
+                if(NOT QT_HOST_PATH AND DEFINED ENV{{QT_HOST_PATH}})
+                    set(QT_HOST_PATH "$ENV{{QT_HOST_PATH}}")
+                endif()
+                include("${{QT_HOST_PATH}}/{host_tools_cmake}")
                 """)
 
         filecontents += textwrap.dedent(f"""\
@@ -1096,7 +1127,8 @@ class QtConan(ConanFile):
         self.runenv_info.define("QT_PLUGIN_PATH", os.path.join(self.package_folder, "plugins"))
         self.buildenv_info.define("QT_PLUGIN_PATH", os.path.join(self.package_folder, "plugins"))
 
-        self.buildenv_info.define("QT_HOST_PATH", self.package_folder)
+        if not cross_building(self):
+            self.buildenv_info.define("QT_HOST_PATH", self.package_folder)
 
         build_modules = {}
         def _add_build_module(component, module):
@@ -1171,6 +1203,22 @@ class QtConan(ConanFile):
             self.cpp_info.components["qtPlatform"].system_libs.append("log")
         if self.settings.os in ["Linux", "FreeBSD"]:
             self.cpp_info.components["qtPlatform"].system_libs.append("pthread")
+        if self.settings.os == "Emscripten":
+            # Mirror the static Qt6::Platform link options; embind is normally added by qt_add_executable()
+            # https://github.com/qt/qtbase/blob/v6.12.0/cmake/QtWasmHelpers.cmake
+            # https://github.com/qt/qtbase/blob/v6.12.0/src/corelib/Qt6WasmMacros.cmake
+            self.cpp_info.components["qtPlatform"].exelinkflags.extend([
+                "-sMAX_WEBGL_VERSION=2", "-sSTACK_SIZE=5MB",
+                "-sALLOW_MEMORY_GROWTH", "-sFETCH", "-lembind",
+            ])
+            if Version(self.settings.compiler.version) < "6.0.8":
+                # BigInt is enabled by default and this flag is deprecated since Emscripten 6.0.8.
+                self.cpp_info.components["qtPlatform"].exelinkflags.append("-sWASM_BIGINT=1")
+            if self._has_threads:
+                self.cpp_info.components["qtPlatform"].cflags.append("-pthread")
+                self.cpp_info.components["qtPlatform"].cxxflags.append("-pthread")
+                self.cpp_info.components["qtPlatform"].exelinkflags.extend(["-pthread", "-Wno-pthreads-mem-growth"])
+                self.cpp_info.components["qtPlatform"].sharedlinkflags.extend(["-pthread", "-Wno-pthreads-mem-growth"])
         if is_msvc(self):
             self.cpp_info.components["qtPlatform"].cxxflags.append("-permissive-")
             self.cpp_info.components["qtPlatform"].cxxflags.append("-Zc:__cplusplus")
@@ -1390,13 +1438,17 @@ class QtConan(ConanFile):
             self.cpp_info.components["qtQmlImportScanner"].set_property("cmake_target_aliases", ["Qt::QmlImportScanner"])
             self.cpp_info.components["qtQmlImportScanner"].requires = _get_corrected_reqs(["Qml"])
             if qt_quick_enabled:
-                _create_module("Quick", ["Gui", "Qml", "QmlModels"])
+                quick_reqs = ["Gui", "Qml", "QmlModels"]
+                if self.options.get_safe("opengl", "no") != "no":
+                    quick_reqs.append("OpenGL")
+                _create_module("Quick", quick_reqs)
                 _add_build_module("qtQuick", self._cmake_qt6_private_file("Quick"))
                 if self.options.widgets:
                     _create_module("QuickWidgets", ["Gui", "Qml", "Quick", "Widgets"])
                 _create_module("QuickShapes", ["Gui", "Qml", "Quick"])
                 _create_module("QuickTest", ["Test", "Quick"])
-            _create_module("QmlWorkerScript", ["Qml"])
+            if self._has_threads and "qml_worker_script" not in disabled_features:
+                _create_module("QmlWorkerScript", ["Qml"])
 
         if self.options.qttools and self.options.gui and self.options.widgets:
             self.cpp_info.components["qtLinguistTools"].set_property("cmake_target_name", "Qt6::LinguistTools")
@@ -1725,18 +1777,6 @@ class QtConan(ConanFile):
                 component_name = "qtCore"
 
             if component_name in self.cpp_info.components:
-                module = os.path.join("lib", "cmake", m, f"{m}Macros.cmake")
-                if os.path.isfile(module):
-                    _add_build_module(component_name, module)
-
-                module = os.path.join("lib", "cmake", m, f"{m}ConfigExtras.cmake")
-                if os.path.isfile(module):
-                    _add_build_module(component_name, module)
-
-                module = os.path.join("lib", "cmake", m, "QtInstallPaths.cmake")
-                if os.path.isfile(module):
-                    _add_build_module(component_name, module)
-
                 cmake_dir = os.path.join(self.package_folder, "lib", "cmake", m)
                 helper_modules = glob.glob(os.path.join(cmake_dir, "QtPublic*Helpers.cmake"))
 
@@ -1748,10 +1788,24 @@ class QtConan(ConanFile):
                     helper_modules.remove(include_guard_module)
                     helper_modules.insert(0, include_guard_module)
 
+                # Helpers must precede ConfigExtras, which may call them (e.g. on Emscripten)
+                # See https://github.com/qt/qtbase/blob/v6.12.0/cmake/QtConfig.cmake.in#L15-L18
                 for helper_module in helper_modules:
                     _add_build_module(component_name, helper_module)
                 for helper_module in glob.glob(os.path.join(cmake_dir, "Qt6QmlPublic*Helpers.cmake")):
                     _add_build_module(component_name, helper_module)
+
+                module = os.path.join("lib", "cmake", m, f"{m}Macros.cmake")
+                if os.path.isfile(module):
+                    _add_build_module(component_name, module)
+
+                module = os.path.join("lib", "cmake", m, f"{m}ConfigExtras.cmake")
+                if os.path.isfile(module):
+                    _add_build_module(component_name, module)
+
+                module = os.path.join("lib", "cmake", m, "QtInstallPaths.cmake")
+                if os.path.isfile(module):
+                    _add_build_module(component_name, module)
 
                 self.cpp_info.components[component_name].builddirs.append(os.path.join("lib", "cmake", m))
 
