@@ -1,0 +1,48 @@
+# https://docs.conan.io/2/examples/cross_build/emscripten.html
+# The emsdk tool_require is resolved from the conan-toolchains local recipes
+# index (https://github.com/conan-io/conan-toolchains), which is registered as
+# a conan remote in the devcontainer (Conan Center only has emsdk <= 3.1.73).
+# Qt 6.12.x recommends Emscripten 5.0.5; this profile builds Qt from source
+# with the newer SDK, not against Qt's precompiled Wasm binaries.
+# (https://doc.qt.io/qt-6/wasm.html).
+
+[settings]
+os=Emscripten
+arch=wasm
+build_type=Release
+compiler=emcc
+compiler.cppstd=20
+compiler.libcxx=libc++
+compiler.version=6.0.13
+
+[tool_requires]
+emsdk/6.0.13
+cmake/4.5.1
+
+[conf]
+tools.system.package_manager:mode=install
+tools.system.package_manager:sudo=True
+tools.system.package_manager:sudo_askpass=True
+
+# Set Ninja as default generator as it will avoid Windows issues
+tools.cmake.cmaketoolchain:generator=Ninja
+
+[options]
+# Only Qt is shared: its dependencies do not all build as shared libraries for Emscripten (e.g. md4c)
+*:shared=False
+qt/*:shared=True
+
+qt/*:qtdeclarative=True
+qt/*:qtshadertools=True
+qt/*:qtsvg=True
+qt/*:opengl=es2
+qt/*:widgets=False
+qt/*:openssl=False
+qt/*:with_pq=False
+qt/*:with_odbc=False
+qt/*:with_sqlite3=False
+harfbuzz/*:with_glib=False
+
+# QML and shader consumers need the corresponding tools in the build-context Qt package:
+# -o:b 'qt/*:qtdeclarative=True' -o:b 'qt/*:qtshadertools=True'
+# conan create recipes/qt/6.x.x --version=6.12.0 -pr:h profiles/wasm -pr:b profiles/host --build=missing -c:a tools.build:jobs=12

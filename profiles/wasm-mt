@@ -1,0 +1,7 @@
+# Apply after profiles/wasm:
+#   -pr:h profiles/wasm -pr:h profiles/wasm-mt
+
+[settings]
+compiler.threads=posix
+
+# conan create recipes/qt/6.x.x --version=6.12.0 -pr:h profiles/wasm -pr:h profiles/wasm-mt -pr:b profiles/host --build=missing -o:b 'qt/*:qtdeclarative=True' -o:b 'qt/*:qtshadertools=True' -c:a tools.build:jobs=12

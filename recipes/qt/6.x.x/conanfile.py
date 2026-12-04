@@ -293,6 +293,8 @@ class QtConan(ConanFile):
 
         if self.settings.os == "Emscripten" and self.settings.get_safe("compiler.threads") == "wasm_workers":
             raise ConanInvalidConfiguration("Qt for WebAssembly supports POSIX threads, not compiler.threads=wasm_workers")
+        if self.settings.os == "Emscripten" and self.settings.arch != "wasm":
+            raise ConanInvalidConfiguration(f"Qt for WebAssembly is only supported with arch=wasm, not arch={self.settings.arch}")
 
         if self.settings_target is None:
             # Raise when consumed in the host context, but allow comaptible when
@@ -932,6 +934,11 @@ class QtConan(ConanFile):
         filecontents += f"set(QT_VERSION_MAJOR {ver.major})\n"
         filecontents += f"set(QT_VERSION_MINOR {ver.minor})\n"
         filecontents += f"set(QT_VERSION_PATCH {ver.patch})\n"
+        if self.settings.os == "Emscripten":
+            # Qt6WasmMacros.cmake uses these features to configure the application thread pool,
+            # and to preload the plugins and QML imports of shared builds.
+            filecontents += f'set(QT_FEATURE_thread {"ON" if self._has_threads else "OFF"})\n'
+            filecontents += f'set(QT_FEATURE_shared {"ON" if self.options.shared else "OFF"})\n'
         if self.settings.os in ["Macos", "iOS", "visionOS"]:
             # https://github.com/qt/qtbase/blob/v6.12.0/cmake/QtConfig.cmake.in#L75-L83
             filecontents += f'set(__qt_internal_cmake_apple_support_files_path "${{CMAKE_CURRENT_LIST_DIR}}/../../../lib/cmake/Qt6/{str(self.settings.os).lower()}")\n'
@@ -1216,16 +1223,26 @@ class QtConan(ConanFile):
         if self.settings.os in ["Linux", "FreeBSD"]:
             self.cpp_info.components["qtPlatform"].system_libs.append("pthread")
         if self.settings.os == "Emscripten":
-            # Mirror the static Qt6::Platform link options; embind is normally added by qt_add_executable()
+            # Mirror the Qt6::Platform link options
             # https://github.com/qt/qtbase/blob/v6.12.0/cmake/QtWasmHelpers.cmake
             # https://github.com/qt/qtbase/blob/v6.12.0/src/corelib/Qt6WasmMacros.cmake
             self.cpp_info.components["qtPlatform"].exelinkflags.extend([
                 "-sMAX_WEBGL_VERSION=2", "-sSTACK_SIZE=5MB",
-                "-sALLOW_MEMORY_GROWTH", "-sFETCH", "-lembind",
+                "-sALLOW_MEMORY_GROWTH", "-sFETCH",
             ])
+            if not self.options.shared:
+                # embind is normally added by qt_add_executable(). Not for shared builds: main modules link
+                # the whole system libraries, and a second -lembind gives duplicate symbols
+                self.cpp_info.components["qtPlatform"].exelinkflags.append("-lembind")
             if Version(self.settings.compiler.version) < "6.0.8":
                 # BigInt is enabled by default and this flag is deprecated since Emscripten 6.0.8.
                 self.cpp_info.components["qtPlatform"].exelinkflags.append("-sWASM_BIGINT=1")
+            if self.options.shared:
+                # Executables are main modules, which load the Qt libraries and plugins (side modules) at run time
+                self.cpp_info.components["qtPlatform"].cflags.append("-fPIC")
+                self.cpp_info.components["qtPlatform"].cxxflags.append("-fPIC")
+                self.cpp_info.components["qtPlatform"].exelinkflags.append("-sMAIN_MODULE=1")
+                self.cpp_info.components["qtPlatform"].sharedlinkflags.append("-sSIDE_MODULE=1")
             if self._has_threads:
                 self.cpp_info.components["qtPlatform"].cflags.append("-pthread")
                 self.cpp_info.components["qtPlatform"].cxxflags.append("-pthread")

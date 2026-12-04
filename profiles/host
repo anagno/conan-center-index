@@ -1,0 +1,19 @@
+[settings]
+arch=x86_64
+build_type=Release
+compiler=clang
+compiler.cppstd=gnu17
+compiler.libcxx=libstdc++11
+compiler.version=18
+os=Linux
+
+[tool_requires]
+cmake/4.5.1
+
+[conf]
+tools.system.package_manager:mode=install
+tools.system.package_manager:sudo=True
+tools.system.package_manager:sudo_askpass=True
+
+# Set Ninja as default generator as it will avoid Windows issues
+tools.cmake.cmaketoolchain:generator=Ninja
